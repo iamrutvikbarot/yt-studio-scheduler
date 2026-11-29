@@ -172,6 +172,103 @@ class ChannelGuardTests(unittest.TestCase):
         mock_drive_flow.assert_called_once_with("cid_2", "sec_2", get_youtube_token.GDRIVE_SCOPES)
         self.assertIn("GDRIVE_REFRESH_TOKEN: new_drive_tok", out_drive)
 
+    def test_sanitize_youtube_tags_enforces_budget_and_cleans_invalid_chars(self):
+        tags = pau.sanitize_youtube_tags("#meesho #kurti #shorts #meesho")
+        self.assertEqual(tags, ["meesho", "kurti", "shorts"])
+
+        emoji_tags = pau.sanitize_youtube_tags("meesho kurti 😱, <script>haul</script>, saree ✨, meesho kurti")
+        self.assertEqual(emoji_tags, ["meesho kurti", "script haul script", "saree"])
+
+        # Long list must stay within YouTube's 500-char total budget (including quotes for spaces + commas)
+        many_tags = ", ".join(f"meesho ethnic wear {idx}" for idx in range(40))
+        trimmed = pau.sanitize_youtube_tags(many_tags)
+        self.assertGreater(len(trimmed), 10)
+        yt_budget_len = sum(len(t) + (2 if " " in t else 0) for t in trimmed) + max(0, len(trimmed) - 1)
+        self.assertLessEqual(yt_budget_len, 450)
+
+    def test_upload_to_youtube_retries_without_tags_on_invalid_tags_error(self):
+        yt = _make_fake_youtube(
+            items=[{
+                "id": "UCtarget123",
+                "snippet": {"title": "Mayu Barot", "customUrl": "@stylewalimayu"},
+            }]
+        )
+        insert_req = yt.videos.return_value.insert.return_value
+        insert_req.next_chunk.side_effect = [
+            RuntimeError("HttpError 400 reason: 'invalidTags' The request metadata specifies invalid video keywords."),
+            (None, {"id": "yt_recovered_999"}),
+        ]
+
+        with tempfile.NamedTemporaryFile(suffix=".mp4") as tmp:
+            tmp.write(b"0" * 2048)
+            tmp.flush()
+            with patch.object(pau, "YT_REFRESH_TOKEN", "yt_tok"), \
+                 patch.object(pau, "YT_CLIENT_ID", "cid"), \
+                 patch.object(pau, "EXPECTED_YT_CHANNEL_ID", "UCtarget123"):
+                vid = pau.upload_to_youtube(
+                    video_path=tmp.name,
+                    title="Test <Short>",
+                    description="Desc",
+                    tags="fashion, kurti",
+                    youtube_client=yt,
+                )
+
+        self.assertEqual(vid, "yt_recovered_999")
+        self.assertEqual(yt.videos.return_value.insert.call_count, 2)
+        second_body = yt.videos.return_value.insert.call_args_list[1].kwargs["body"]
+        self.assertNotIn("tags", second_body["snippet"])
+
+    def test_process_sheet_recovers_scheduled_row_missing_yt_link_and_marks_failed_on_yt_error(self):
+        yt = _make_fake_youtube(
+            items=[{
+                "id": "UCtarget123",
+                "snippet": {"title": "Mayu Barot", "customUrl": "@stylewalimayu"},
+            }]
+        )
+        fake_sheet = MagicMock()
+        fake_sheet.title = "Shorts & Reels Auto Scheduler"
+        fake_sheet.get_all_values.return_value = [
+            ["id", "status", "scheduled_time", "video_url", "music_url", "yt_title", "yt_link", "ig_id", "fb_id", "log"],
+            [
+                "7",
+                "SCHEDULED",
+                "2099-12-01 18:45",
+                "https://drive.google.com/file/d/vid1/view",
+                "https://drive.google.com/file/d/aud1/view",
+                "My Short",
+                "",
+                "https://drive.google.com/file/d/merged1/view",
+                "https://www.facebook.com/reel/123",
+                "",
+            ],
+        ]
+        fake_spreadsheet = MagicMock()
+        fake_spreadsheet.worksheets.return_value = [fake_sheet]
+        fake_gc = MagicMock()
+        fake_gc.open_by_key.return_value = fake_spreadsheet
+
+        def _fake_download(url, out_path, sa_info=None):
+            with open(out_path, "wb") as f:
+                f.write(b"0" * 2048)
+            return out_path
+
+        with patch.object(pau, "SHEET_ID", "sheet_123"), \
+             patch.object(pau, "SERVICE_ACCOUNT_JSON", '{"type": "service_account"}'), \
+             patch.object(pau, "YT_REFRESH_TOKEN", "yt_tok"), \
+             patch.object(pau, "YT_CLIENT_ID", "cid"), \
+             patch.object(pau, "EXPECTED_YT_CHANNEL_ID", "UCtarget123"), \
+             patch.object(pau.gspread, "service_account_from_dict", return_value=fake_gc), \
+             patch.object(pau, "get_youtube_client", return_value=yt), \
+             patch.object(pau, "download_media", side_effect=_fake_download), \
+             patch.object(pau, "merge_audio_and_video", side_effect=lambda v, a, out, vol: v), \
+             patch.object(pau, "is_link_live", return_value=True), \
+             patch.object(pau, "upload_to_youtube", side_effect=RuntimeError("quotaExceeded")):
+            pau.process_sheet()
+
+        # Verify Row #2 was processed and marked FAILED (not SCHEDULED) when YT upload errored
+        status_updates = [call.args for call in fake_sheet.update_cell.call_args_list if call.args[1] == 2]
+        self.assertEqual(status_updates, [(2, 2, "PROCESSING"), (2, 2, "FAILED")])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -582,6 +582,64 @@ def verify_youtube_channel(youtube, expected_channel_id=None):
     return channel_info
 
 
+def sanitize_youtube_tags(raw_tags, max_total_chars=450):
+    """
+    Sanitizes yt_tags to comply with YouTube Data API v3 snippet.tags limits:
+    - removes angle brackets, quotes, control chars, and leading '#'
+    - splits space-separated #hashtags if commas are absent
+    - enforces YouTube's 500-char total tag budget (counting commas and +2 quotes per multi-word tag)
+    """
+    if not raw_tags:
+        return []
+    text = str(raw_tags).strip()
+    if not text:
+        return []
+
+    if "," not in text and "\n" not in text and text.count("#") > 1:
+        raw_parts = text.split()
+    else:
+        raw_parts = re.split(r'[,\n]+', text)
+
+    cleaned_tags = []
+    seen_lower = set()
+    used_chars = 0
+
+    for part in raw_parts:
+        tag = re.sub(r'[^\w\s&-]', " ", part, flags=re.UNICODE)
+        tag = " ".join(tag.split())
+        if not tag or len(tag) > 100:
+            continue
+        key = tag.lower()
+        if key in seen_lower:
+            continue
+
+        # YouTube counts +2 quote chars around multi-word tags and commas between tags
+        tag_cost = len(tag) + (2 if " " in tag else 0) + (1 if cleaned_tags else 0)
+        if used_chars + tag_cost > max_total_chars:
+            continue
+
+        cleaned_tags.append(tag)
+        seen_lower.add(key)
+        used_chars += tag_cost
+
+    return cleaned_tags
+
+
+def _execute_youtube_insert(youtube, body, video_path):
+    """Executes a resumable YouTube videos.insert upload and returns the video ID."""
+    media = MediaFileUpload(video_path, chunksize=-1, resumable=True, mimetype="video/mp4")
+    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+
+    print(f"🚀 Uploading to YouTube: '{body['snippet']['title']}'...")
+    response = None
+    while response is None:
+        status, response = request.next_chunk()
+        if status:
+            print(f"  YouTube upload progress: {int(status.progress() * 100)}%")
+
+    return response.get("id")
+
+
 def upload_to_youtube(video_path, title, description, tags, target_utc_dt=None, youtube_client=None, verify_channel=True):
     if not YT_REFRESH_TOKEN or not YT_CLIENT_ID:
         print("⚠️ YouTube credentials not set. Skipping YouTube upload.")
@@ -593,16 +651,20 @@ def upload_to_youtube(video_path, title, description, tags, target_utc_dt=None, 
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
 
-    tag_list = [t.strip() for t in str(tags).split(",") if t.strip()]
+    tag_list = sanitize_youtube_tags(tags)
+    clean_title = re.sub(r'[<>]', '', str(title)).strip()[:100]
     full_description = f"{description}\n\n#Shorts"
 
+    snippet = {
+        "title": clean_title,
+        "description": full_description,
+        "categoryId": "22"
+    }
+    if tag_list:
+        snippet["tags"] = tag_list
+
     body = {
-        "snippet": {
-            "title": str(title)[:100],
-            "description": full_description,
-            "tags": tag_list,
-            "categoryId": "22"
-        },
+        "snippet": snippet,
         "status": {
             "selfDeclaredMadeForKids": False
         }
@@ -616,17 +678,17 @@ def upload_to_youtube(video_path, title, description, tags, target_utc_dt=None, 
         body["status"]["privacyStatus"] = "public"
         print("📢 YouTube Short scheduled for immediate public release.")
 
-    media = MediaFileUpload(video_path, chunksize=-1, resumable=True, mimetype="video/mp4")
-    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    try:
+        video_id = _execute_youtube_insert(youtube, body, video_path)
+    except Exception as exc:
+        err_lower = str(exc).lower()
+        if ("invalidtags" in err_lower or "invalid video keywords" in err_lower) and body["snippet"].get("tags"):
+            print("  ⚠️ YouTube rejected tags (invalidTags); retrying upload without tags...")
+            body["snippet"].pop("tags", None)
+            video_id = _execute_youtube_insert(youtube, body, video_path)
+        else:
+            raise
 
-    print(f"🚀 Uploading to YouTube: '{title}'...")
-    response = None
-    while response is None:
-        status, response = request.next_chunk()
-        if status:
-            print(f"  YouTube upload progress: {int(status.progress() * 100)}%")
-
-    video_id = response.get("id")
     print(f"✅ YouTube Upload Complete! Link: https://youtu.be/{video_id}")
     return video_id
 
@@ -1187,6 +1249,9 @@ def process_sheet():
         elif status == "SCHEDULED" and not ig_is_live:
             should_process = True
             print(f"  📦 Row #{i} ('{title[:25]}...'): Generating missing merged video download link...")
+        elif status == "SCHEDULED" and YT_REFRESH_TOKEN and YT_CLIENT_ID and (not existing_yt_link or not existing_yt_link.startswith("http")):
+            should_process = True
+            print(f"  📺 Row #{i} ('{title[:25]}...'): Missing YouTube link on SCHEDULED row — retrying YouTube upload...")
         elif status == "SCHEDULED":
             if target_utc and now_utc >= target_utc:
                 print(f"  ⏰ Scheduled time reached for Row #{i} ('{title[:25]}...') at {scheduled_str}!")
@@ -1346,10 +1411,15 @@ def process_sheet():
 
                 # 6. Update Sheet
                 is_future = bool(target_utc and (target_utc - now_utc).total_seconds() > 600)
-                yt_status_note = "YT" if (yt_link and str(yt_link).startswith("http")) else ("YT FAILED" if yt_error else "YT skipped")
-                fb_status_note = "FB" if (fb_link and str(fb_link).startswith("http")) else ("FB FAILED" if fb_error else "FB skipped")
+                yt_ok = bool(yt_link and str(yt_link).startswith("http"))
+                fb_ok = bool(fb_link and str(fb_link).startswith("http"))
+                yt_status_note = "YT" if yt_ok else ("YT FAILED" if yt_error else "YT skipped")
+                fb_status_note = "FB" if fb_ok else ("FB FAILED" if fb_error else "FB skipped")
 
-                if is_future:
+                if yt_error and not yt_ok:
+                    new_status = "FAILED"
+                    log_text = f"{yt_status_note} & {fb_status_note} | Merged Reel ready for Instagram (at {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')})"
+                elif is_future:
                     new_status = "SCHEDULED"
                     log_text = f"{yt_status_note} & {fb_status_note} scheduled | Merged Reel ready for Instagram (at {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')})"
                 else:
