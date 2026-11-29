@@ -4,6 +4,7 @@ node_modules/
 Thumbs.db
 
 # Python & Secrets
+.venv/
 __pycache__/
 *.pyc
 *.pickle

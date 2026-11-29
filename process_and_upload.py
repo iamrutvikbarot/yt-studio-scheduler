@@ -29,6 +29,12 @@ SERVICE_ACCOUNT_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
 YT_CLIENT_ID = os.getenv("YT_CLIENT_ID")
 YT_CLIENT_SECRET = os.getenv("YT_CLIENT_SECRET")
 YT_REFRESH_TOKEN = os.getenv("YT_REFRESH_TOKEN")
+EXPECTED_YT_CHANNEL_ID = (os.getenv("EXPECTED_YT_CHANNEL_ID") or os.getenv("YT_CHANNEL_ID") or "").strip()
+
+# Separate Google Drive OAuth (optional; avoids mixing Drive login with a Brand Account YouTube token)
+GDRIVE_CLIENT_ID = (os.getenv("GDRIVE_CLIENT_ID") or YT_CLIENT_ID or "").strip()
+GDRIVE_CLIENT_SECRET = (os.getenv("GDRIVE_CLIENT_SECRET") or YT_CLIENT_SECRET or "").strip()
+GDRIVE_REFRESH_TOKEN = (os.getenv("GDRIVE_REFRESH_TOKEN") or "").strip()
 
 # Instagram Meta Graph API
 IG_USER_ID = os.getenv("IG_USER_ID")
@@ -497,6 +503,10 @@ def merge_audio_and_video(video_path, audio_path, output_path, music_volume=1.0)
 # ==============================================================================
 # 3. YOUTUBE SHORTS UPLOADER & SCHEDULER
 # ==============================================================================
+class YouTubeChannelMismatchError(RuntimeError):
+    """Raised when the authorized YouTube token points to an unexpected channel."""
+
+
 def get_youtube_client():
     creds = Credentials(
         token=None,
@@ -504,17 +514,83 @@ def get_youtube_client():
         token_uri="https://oauth2.googleapis.com/token",
         client_id=YT_CLIENT_ID,
         client_secret=YT_CLIENT_SECRET,
-        scopes=["https://www.googleapis.com/auth/youtube.upload"]
     )
     creds.refresh(Request())
     return build("youtube", "v3", credentials=creds)
 
-def upload_to_youtube(video_path, title, description, tags, target_utc_dt=None):
+
+def _channel_matches_expected(channel_info, expected):
+    """Checks whether channel_info matches an expected UC... channel ID or @handle."""
+    if not expected:
+        return True
+    target = str(expected).strip()
+    if target.startswith("@"):
+        actual_handle = (channel_info.get("custom_url") or "").lstrip("@").lower()
+        return bool(actual_handle) and actual_handle == target.lstrip("@").lower()
+    return channel_info.get("id") == target
+
+
+def verify_youtube_channel(youtube, expected_channel_id=None):
+    """
+    Logs the authorized YouTube channel and aborts if expected_channel_id is set
+    and does not match the token's channel.
+    """
+    expected = (expected_channel_id or "").strip()
+    try:
+        resp = youtube.channels().list(part="id,snippet", mine=True).execute()
+    except Exception as exc:
+        err_text = str(exc)
+        is_scope_err = "insufficientPermissions" in err_text or "Insufficient Permission" in err_text or "403" in err_text
+        if expected:
+            raise YouTubeChannelMismatchError(
+                f"Cannot verify target YouTube channel against EXPECTED_YT_CHANNEL_ID='{expected}': {exc}. "
+                "Re-run 'python get_youtube_token.py' (which includes youtube.readonly scope) and update YT_REFRESH_TOKEN."
+            ) from exc
+        if is_scope_err:
+            print(
+                "  ⚠️ Cannot read YouTube channel name/ID because YT_REFRESH_TOKEN lacks youtube.readonly scope. "
+                "Re-run 'python get_youtube_token.py' and set EXPECTED_YT_CHANNEL_ID to prevent wrong-channel uploads."
+            )
+            return None
+        raise
+
+    items = resp.get("items") or []
+    if not items:
+        raise YouTubeChannelMismatchError(
+            "No YouTube channel is associated with YT_REFRESH_TOKEN. "
+            "Re-run 'python get_youtube_token.py' and select the intended YouTube channel."
+        )
+
+    ch = items[0]
+    snippet = ch.get("snippet") or {}
+    channel_info = {
+        "id": ch.get("id", ""),
+        "title": snippet.get("title", "Unknown"),
+        "custom_url": snippet.get("customUrl", ""),
+    }
+    handle = f" ({channel_info['custom_url']})" if channel_info["custom_url"] else ""
+    print(f"📺 Authorized YouTube Channel: '{channel_info['title']}'{handle} [ID: {channel_info['id']}]")
+
+    if expected and not _channel_matches_expected(channel_info, expected):
+        raise YouTubeChannelMismatchError(
+            f"YouTube channel mismatch! Expected '{expected}', but YT_REFRESH_TOKEN is authorized for "
+            f"'{channel_info['title']}'{handle} [ID: {channel_info['id']}]. "
+            "Re-run 'python get_youtube_token.py', select the intended channel on Google's picker screen, "
+            "and update YT_REFRESH_TOKEN in GitHub Secrets."
+        )
+
+    return channel_info
+
+
+def upload_to_youtube(video_path, title, description, tags, target_utc_dt=None, youtube_client=None, verify_channel=True):
     if not YT_REFRESH_TOKEN or not YT_CLIENT_ID:
         print("⚠️ YouTube credentials not set. Skipping YouTube upload.")
         return None
 
-    youtube = get_youtube_client()
+    youtube = youtube_client or get_youtube_client()
+    if verify_channel:
+        verify_youtube_channel(youtube, EXPECTED_YT_CHANNEL_ID)
+
     now_utc = datetime.datetime.now(datetime.timezone.utc)
 
     tag_list = [t.strip() for t in str(tags).split(",") if t.strip()]
@@ -558,6 +634,33 @@ def upload_to_youtube(video_path, title, description, tags, target_utc_dt=None):
 # ==============================================================================
 # 4. MERGED VIDEO DOWNLOAD LINK (FOR INSTAGRAM MANUAL POSTING)
 # ==============================================================================
+def _upload_file_to_drive(credentials, upload_target, filename, folder_id):
+    """Uploads an MP4 file to a Google Drive folder and shares it for link access."""
+    drive_service = build("drive", "v3", credentials=credentials)
+    file_metadata = {
+        "name": filename,
+        "mimeType": "video/mp4",
+        "parents": [folder_id]
+    }
+    media = MediaFileUpload(upload_target, mimetype="video/mp4", resumable=True)
+    f_obj = drive_service.files().create(
+        body=file_metadata,
+        media_body=media,
+        fields="id, webViewLink",
+        supportsAllDrives=True
+    ).execute()
+    f_id = f_obj.get("id")
+    try:
+        drive_service.permissions().create(
+            fileId=f_id,
+            body={"type": "anyone", "role": "reader"},
+            supportsAllDrives=True
+        ).execute()
+    except Exception:
+        pass
+    return f_obj.get("webViewLink") or f"https://drive.google.com/file/d/{f_id}/view?usp=sharing"
+
+
 def upload_merged_video(file_path, row_id, title):
     """
     Uploads the merged video (video + song) to the target Google Drive folder (primary)
@@ -578,47 +681,32 @@ def upload_merged_video(file_path, row_id, title):
             print(f"  ⚠️ Could not copy to target filename {filename}: {e_copy}")
             upload_target = file_path
 
-    # 1. Primary: Upload to Google Drive folder using User OAuth (User quota)
-    try:
-        if YT_REFRESH_TOKEN and YT_CLIENT_ID and YT_CLIENT_SECRET:
-            user_creds = Credentials(
+    # 1. Primary: Upload to Google Drive folder using dedicated GDRIVE_REFRESH_TOKEN (or legacy YT_REFRESH_TOKEN)
+    drive_cid = GDRIVE_CLIENT_ID or YT_CLIENT_ID
+    drive_csec = GDRIVE_CLIENT_SECRET or YT_CLIENT_SECRET
+    oauth_drive_cfg = None
+    if GDRIVE_REFRESH_TOKEN and drive_cid and drive_csec:
+        oauth_drive_cfg = ("GDRIVE OAuth", GDRIVE_REFRESH_TOKEN, drive_cid, drive_csec, False)
+    elif YT_REFRESH_TOKEN and YT_CLIENT_ID and YT_CLIENT_SECRET:
+        oauth_drive_cfg = ("Legacy YT OAuth", YT_REFRESH_TOKEN, YT_CLIENT_ID, YT_CLIENT_SECRET, True)
+
+    if oauth_drive_cfg:
+        label, r_token, c_id, c_secret, is_legacy = oauth_drive_cfg
+        try:
+            drive_creds = Credentials(
                 None,
-                refresh_token=YT_REFRESH_TOKEN,
+                refresh_token=r_token,
                 token_uri="https://oauth2.googleapis.com/token",
-                client_id=YT_CLIENT_ID,
-                client_secret=YT_CLIENT_SECRET,
-                scopes=[
-                    "https://www.googleapis.com/auth/youtube.upload",
-                    "https://www.googleapis.com/auth/drive"
-                ]
+                client_id=c_id,
+                client_secret=c_secret,
+                scopes=["https://www.googleapis.com/auth/drive"],
             )
-            drive_service = build("drive", "v3", credentials=user_creds)
-            file_metadata = {
-                "name": filename,
-                "mimeType": "video/mp4",
-                "parents": [TARGET_DRIVE_FOLDER_ID]
-            }
-            media = MediaFileUpload(upload_target, mimetype="video/mp4", resumable=True)
-            f_obj = drive_service.files().create(
-                body=file_metadata,
-                media_body=media,
-                fields="id, webViewLink",
-                supportsAllDrives=True
-            ).execute()
-            f_id = f_obj.get("id")
-            try:
-                drive_service.permissions().create(
-                    fileId=f_id,
-                    body={"type": "anyone", "role": "reader"},
-                    supportsAllDrives=True
-                ).execute()
-            except Exception:
-                pass
-            drive_url = f_obj.get("webViewLink") or f"https://drive.google.com/file/d/{f_id}/view?usp=sharing"
-            print(f"  ✅ Uploaded merged video to Google Drive folder '{TARGET_DRIVE_FOLDER_ID}': {drive_url}")
+            drive_url = _upload_file_to_drive(drive_creds, upload_target, filename, TARGET_DRIVE_FOLDER_ID)
+            print(f"  ✅ Uploaded merged video to Google Drive folder '{TARGET_DRIVE_FOLDER_ID}' ({label}): {drive_url}")
             return drive_url
-    except Exception as e_user_drive:
-        print(f"  ⚠️ User OAuth Google Drive upload attempt: {e_user_drive}")
+        except Exception as e_drive:
+            hint = " Tip: Set GDRIVE_REFRESH_TOKEN via 'python get_youtube_token.py --drive' for a dedicated Drive token." if is_legacy else ""
+            print(f"  ⚠️ {label} Google Drive upload failed: {e_drive}.{hint}")
 
     # 2. Try Google Drive upload via Service Account (Shared Drive or with quota)
     try:
@@ -628,29 +716,7 @@ def upload_merged_video(file_path, row_id, title):
                 sa_info,
                 scopes=["https://www.googleapis.com/auth/drive"]
             )
-            drive_service = build("drive", "v3", credentials=creds)
-            file_metadata = {
-                "name": filename,
-                "mimeType": "video/mp4",
-                "parents": [TARGET_DRIVE_FOLDER_ID]
-            }
-            media = MediaFileUpload(upload_target, mimetype="video/mp4", resumable=True)
-            f_obj = drive_service.files().create(
-                body=file_metadata,
-                media_body=media,
-                fields="id, webViewLink",
-                supportsAllDrives=True
-            ).execute()
-            f_id = f_obj.get("id")
-            try:
-                drive_service.permissions().create(
-                    fileId=f_id,
-                    body={"type": "anyone", "role": "reader"},
-                    supportsAllDrives=True
-                ).execute()
-            except Exception:
-                pass
-            drive_url = f_obj.get("webViewLink") or f"https://drive.google.com/file/d/{f_id}/view?usp=sharing"
+            drive_url = _upload_file_to_drive(creds, upload_target, filename, TARGET_DRIVE_FOLDER_ID)
             print(f"  ✅ Uploaded merged video to Google Drive via Service Account: {drive_url}")
             return drive_url
     except Exception as eg:
@@ -1079,6 +1145,11 @@ def process_sheet():
     session_used_ids = set()
     session_used_names = set()
 
+    yt_client = None
+    if YT_REFRESH_TOKEN and YT_CLIENT_ID:
+        yt_client = get_youtube_client()
+        verify_youtube_channel(yt_client, EXPECTED_YT_CHANNEL_ID)
+
     for row_offset, row in enumerate(data_rows):
         i = row_offset + header_row_index + 2
         row_dict = {}
@@ -1222,6 +1293,7 @@ def process_sheet():
 
                 # 3. Upload to YouTube Shorts (Skip if already uploaded)
                 yt_link = existing_yt_link
+                yt_error = None
                 if not yt_link or not yt_link.startswith("http"):
                     try:
                         yt_id = upload_to_youtube(
@@ -1229,11 +1301,16 @@ def process_sheet():
                             title=title,
                             description=get_field(row_dict, "yt_description", "description", "desc"),
                             tags=get_field(row_dict, "yt_tags", "tags"),
-                            target_utc_dt=target_utc
+                            target_utc_dt=target_utc,
+                            youtube_client=yt_client,
+                            verify_channel=(yt_client is None),
                         )
                         if yt_id:
                             yt_link = f"https://youtu.be/{yt_id}"
+                    except YouTubeChannelMismatchError:
+                        raise
                     except Exception as ex_yt:
+                        yt_error = str(ex_yt)
                         print(f"❌ YouTube Upload Failed: {ex_yt}")
                 else:
                     print(f"  ℹ️ YouTube Short already uploaded: {existing_yt_link}. Skipping YT upload.")
@@ -1269,14 +1346,17 @@ def process_sheet():
 
                 # 6. Update Sheet
                 is_future = bool(target_utc and (target_utc - now_utc).total_seconds() > 600)
+                yt_status_note = "YT" if (yt_link and str(yt_link).startswith("http")) else ("YT FAILED" if yt_error else "YT skipped")
                 fb_status_note = "FB" if (fb_link and str(fb_link).startswith("http")) else ("FB FAILED" if fb_error else "FB skipped")
 
                 if is_future:
                     new_status = "SCHEDULED"
-                    log_text = f"YT & {fb_status_note} scheduled | Merged Reel ready for Instagram (at {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')})"
+                    log_text = f"{yt_status_note} & {fb_status_note} scheduled | Merged Reel ready for Instagram (at {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')})"
                 else:
                     new_status = "PUBLISHED"
-                    log_text = f"YT & {fb_status_note} processed | Merged Reel ready for Instagram at {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+                    log_text = f"{yt_status_note} & {fb_status_note} processed | Merged Reel ready for Instagram at {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+                if yt_error:
+                    log_text += f" | YT Err: {yt_error[:100]}"
                 if fb_error:
                     log_text += f" | FB Err: {fb_error[:100]}"
 
